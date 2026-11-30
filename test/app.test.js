@@ -1,0 +1,52 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+
+test('comptes, invitations, confidentialité et gestion des codes', async t => {
+  const listener = createServer().listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const port = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  const dataDir = mkdtempSync(join(tmpdir(), 'cercle-test-'));
+  const server = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: String(port), DATA_DIR: dataDir }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(async () => { server.kill(); await once(server, 'exit'); rmSync(dataDir, { recursive: true, force: true }); });
+  await once(server.stdout, 'data');
+  const base = `http://localhost:${port}`;
+  async function request(path, { method = 'GET', data, cookie, origin = base } = {}) {
+    const response = await fetch(`${base}/api${path}`, { method, headers: { Origin: origin, ...(cookie ? { Cookie: cookie } : {}), ...(data ? { 'Content-Type': 'application/json' } : {}) }, body: data ? JSON.stringify(data) : undefined });
+    return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie')?.split(';')[0] };
+  }
+  const alice = await request('/register', { method: 'POST', data: { name: 'Alice', username: 'alice', password: 'motdepasse123' } });
+  const bob = await request('/register', { method: 'POST', data: { name: 'Bob', username: 'bob', password: 'motdepasse123' } });
+  const charlie = await request('/register', { method: 'POST', data: { name: 'Charlie', username: 'charlie', password: 'motdepasse123' } });
+  assert.equal(alice.status, 200);
+  assert.equal((await request('/login', { method: 'POST', data: { username: 'alice', password: 'incorrect!!' } })).status, 401);
+  assert.equal((await request('/me')).status, 401);
+  assert.equal((await request('/me', { method: 'PUT', cookie: alice.cookie, origin: 'https://malicious.example', data: { name: 'Alice' } })).status, 403);
+  await request('/me', { method: 'PUT', cookie: alice.cookie, data: { name: 'Alice', phone: '0612345678', instagram: '@alice', facebook: 'Alice' } });
+  assert.equal((await request('/codes', { method: 'POST', cookie: alice.cookie, data: { service: 'Test', code: 'BONJOUR', link: 'javascript:alert(1)' } })).status, 400);
+  assert.equal((await request('/codes', { method: 'POST', cookie: alice.cookie, data: { service: 'Test', code: 'BONJOUR', link: 'https://example.com' } })).status, 200);
+  assert.equal((await request('/codes', { cookie: bob.cookie })).data.length, 0);
+  await request('/friends', { method: 'POST', cookie: alice.cookie, data: { username: 'bob' } });
+  const pending = (await request('/friends', { cookie: bob.cookie })).data[0];
+  assert.equal(pending.phone, undefined);
+  assert.equal((await request(`/friends/${pending.friendship_id}`, { method: 'PUT', cookie: alice.cookie, data: {} })).status, 403);
+  assert.equal((await request('/codes', { cookie: bob.cookie })).data.length, 0);
+  await request(`/friends/${pending.friendship_id}`, { method: 'PUT', cookie: bob.cookie, data: {} });
+  assert.equal((await request('/friends', { cookie: bob.cookie })).data[0].phone, '0612345678');
+  const code = (await request('/codes', { cookie: bob.cookie })).data[0];
+  assert.equal(code.code, 'BONJOUR');
+  assert.equal((await request('/codes', { cookie: charlie.cookie })).data.length, 0);
+  assert.equal((await request(`/codes/${code.id}`, { method: 'DELETE', cookie: bob.cookie })).status, 404);
+  assert.equal((await request(`/codes/${code.id}`, { method: 'PUT', cookie: alice.cookie, data: { service: 'Test', code: 'MODIFIE' } })).status, 200);
+  assert.equal((await request('/codes', { cookie: bob.cookie })).data[0].code, 'MODIFIE');
+  await request(`/friends/${pending.friendship_id}`, { method: 'DELETE', cookie: bob.cookie });
+  assert.equal((await request('/codes', { cookie: bob.cookie })).data.length, 0);
+  await request('/logout', { method: 'POST', cookie: alice.cookie });
+  assert.equal((await request('/me', { cookie: alice.cookie })).status, 401);
+});
